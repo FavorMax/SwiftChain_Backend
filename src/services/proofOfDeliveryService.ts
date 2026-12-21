@@ -18,12 +18,8 @@ import env from '../config/env';
 import AppError from '../utils/AppError';
 import logger from '../config/logger';
 import crypto from 'crypto';
-import {
-  buildCompletionAttestation,
-  isDeliveryParticipant,
-  validateHandoffLocation,
-  HandoffRequester,
-} from './driverHandoffService';
+import ProofShare from '../models/ProofShare';
+import { UserRole } from '../interfaces/IUser';
 
 // ─── Constraints ───────────────────────────────────────────────────────────────
 
@@ -43,9 +39,219 @@ export interface UploadProofOfDeliveryInput {
   longitude?: number;
 }
 
+export interface ProofShareRequester {
+  id: string;
+  role: string;
+}
+
+export interface SharedProofView {
+  deliveryId: string;
+  imageUrl: string;
+  mimeType: string;
+  contentHash: string;
+  payload: Record<string, unknown>;
+  signature: string;
+  signedAt: string;
+}
+
 // ─── Service ───────────────────────────────────────────────────────────────────
 
 export class ProofOfDeliveryService {
+  private readonly shareSignature = (
+    shareId: string,
+    deliveryId: string,
+    expires: number,
+  ): string =>
+    crypto
+      .createHmac('sha256', env.POD_ATTESTATION_SECRET)
+      .update(`${shareId}.${deliveryId}.${expires}`)
+      .digest('hex');
+
+  private assertCanShare(delivery: IDelivery, requester: ProofShareRequester): void {
+    if (requester.role === UserRole.ADMIN) return;
+
+    const participants = [
+      delivery.userId,
+      delivery.driverId,
+      delivery.sender ? String(delivery.sender) : undefined,
+      delivery.recipient ? String(delivery.recipient) : undefined,
+    ];
+    if (!participants.includes(requester.id)) {
+      throw new AppError(
+        'You are not allowed to share this delivery proof.',
+        StatusCodes.FORBIDDEN,
+      );
+    }
+  }
+
+  private readVerifiedPayload(delivery: IDelivery): Record<string, unknown> {
+    const proof = delivery.proofOfDelivery;
+    if (!proof?.signedPayload || !this.verifySignedPayload(proof)) {
+      throw new AppError('A verified proof of delivery is required.', StatusCodes.CONFLICT);
+    }
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(proof.signedPayload.canonicalPayload) as Record<string, unknown>;
+    } catch {
+      throw new AppError('The proof-of-delivery payload is invalid.', StatusCodes.CONFLICT);
+    }
+
+    if (
+      payload.deliveryId !== delivery.id ||
+      payload.photoHash !== proof.contentHash ||
+      payload.photoRef !== proof.storageKey
+    ) {
+      throw new AppError(
+        'The proof-of-delivery payload does not match its stored evidence.',
+        StatusCodes.CONFLICT,
+      );
+    }
+
+    return payload;
+  }
+
+  async issueProofShareLink(
+    deliveryId: string,
+    requester: ProofShareRequester,
+  ): Promise<{ url: string; expiresAt: Date }> {
+    if (!Types.ObjectId.isValid(deliveryId)) {
+      throw new AppError('Invalid delivery ID format.', StatusCodes.BAD_REQUEST);
+    }
+
+    const delivery = await Delivery.findById(deliveryId);
+    if (!delivery) throw new AppError('Delivery not found.', StatusCodes.NOT_FOUND);
+
+    this.assertCanShare(delivery, requester);
+    this.readVerifiedPayload(delivery);
+
+    const quotaUpdate = await Delivery.findOneAndUpdate(
+      {
+        _id: delivery._id,
+        $or: [
+          { proofShareCount: { $lt: env.POD_SHARE_MAX_LINKS_PER_DELIVERY } },
+          { proofShareCount: { $exists: false } },
+        ],
+      },
+      { $inc: { proofShareCount: 1 } },
+      { new: true },
+    );
+    if (!quotaUpdate) {
+      throw new AppError(
+        'The share-link quota for this delivery has been reached.',
+        StatusCodes.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const shareId = crypto.randomUUID();
+    const expiresAt = new Date(Date.now() + env.POD_SHARE_TTL_SECONDS * 1000);
+
+    try {
+      await ProofShare.create({
+        deliveryId: delivery._id,
+        shareId,
+        issuedBy: requester.id,
+        expiresAt,
+      });
+    } catch (error) {
+      await Delivery.updateOne({ _id: delivery._id }, { $inc: { proofShareCount: -1 } });
+      throw error;
+    }
+
+    const expires = Math.floor(expiresAt.getTime() / 1000);
+    const signature = this.shareSignature(shareId, delivery.id, expires);
+    const query = new URLSearchParams({
+      deliveryId: delivery.id,
+      expires: String(expires),
+      signature,
+    });
+    const baseUrl = env.APP_BASE_URL.replace(/\/$/, '');
+    return {
+      url: `${baseUrl}/api/v1/deliveries/proof/share/${shareId}?${query.toString()}`,
+      expiresAt,
+    };
+  }
+
+  async getSharedProof(input: {
+    shareId: string;
+    deliveryId: string;
+    expires: string;
+    signature: string;
+  }): Promise<SharedProofView> {
+    const expires = Number(input.expires);
+    if (
+      !Types.ObjectId.isValid(input.deliveryId) ||
+      !Number.isSafeInteger(expires) ||
+      !/^[a-f0-9]{64}$/i.test(input.signature)
+    ) {
+      throw new AppError('Invalid or expired proof share URL.', StatusCodes.NOT_FOUND);
+    }
+
+    const share = await ProofShare.findOne({
+      shareId: input.shareId,
+      deliveryId: input.deliveryId,
+    });
+    if (!share || share.revokedAt) {
+      throw new AppError('This proof share link is unavailable.', StatusCodes.GONE);
+    }
+
+    const expected = this.shareSignature(input.shareId, input.deliveryId, expires);
+    const actualBuffer = Buffer.from(input.signature, 'hex');
+    const expectedBuffer = Buffer.from(expected, 'hex');
+    if (
+      actualBuffer.length !== expectedBuffer.length ||
+      !crypto.timingSafeEqual(actualBuffer, expectedBuffer) ||
+      Math.floor(share.expiresAt.getTime() / 1000) !== expires
+    ) {
+      throw new AppError('Invalid or expired proof share URL.', StatusCodes.NOT_FOUND);
+    }
+    if (Date.now() >= share.expiresAt.getTime()) {
+      throw new AppError('This proof share link has expired.', StatusCodes.GONE);
+    }
+
+    const delivery = await Delivery.findById(input.deliveryId).select('proofOfDelivery');
+    if (!delivery?.proofOfDelivery) {
+      throw new AppError('The shared proof is no longer available.', StatusCodes.GONE);
+    }
+    const payload = this.readVerifiedPayload(delivery);
+    const proof = delivery.proofOfDelivery;
+    const remainingSeconds = Math.max(
+      1,
+      Math.floor((share.expiresAt.getTime() - Date.now()) / 1000),
+    );
+    const imageUrl = await getStorageDriver().getReadUrl(proof.storageKey, remainingSeconds);
+
+    return {
+      deliveryId: delivery.id,
+      imageUrl,
+      mimeType: proof.mimeType,
+      contentHash: proof.contentHash,
+      payload,
+      signature: proof.signedPayload!.signature,
+      signedAt: proof.signedPayload!.signedAt.toISOString(),
+    };
+  }
+
+  async revokeProofShareLink(
+    deliveryId: string,
+    shareId: string,
+    requester: ProofShareRequester,
+  ): Promise<void> {
+    if (!Types.ObjectId.isValid(deliveryId)) {
+      throw new AppError('Invalid delivery ID format.', StatusCodes.BAD_REQUEST);
+    }
+    const delivery = await Delivery.findById(deliveryId);
+    if (!delivery) throw new AppError('Delivery not found.', StatusCodes.NOT_FOUND);
+    this.assertCanShare(delivery, requester);
+
+    const share = await ProofShare.findOne({ shareId, deliveryId: delivery._id });
+    if (!share) throw new AppError('Proof share link not found.', StatusCodes.NOT_FOUND);
+    if (!share.revokedAt) {
+      share.revokedAt = new Date();
+      await share.save();
+    }
+  }
+
   /**
    * Validate, persist, and attach a proof-of-delivery image to a delivery.
    *
@@ -100,15 +306,6 @@ export class ProofOfDeliveryService {
       );
     }
 
-    // Coordinates are optional on the photo itself (the handoff confirmation
-    // is where location is required), but a half-supplied or out-of-range
-    // pair must not be signed into the completion payload.
-    let latitude: number | null = null;
-    let longitude: number | null = null;
-    if (input.latitude !== undefined || input.longitude !== undefined) {
-      ({ latitude, longitude } = validateHandoffLocation(input.latitude, input.longitude));
-    }
-
     const maxBytes = env.PROOF_OF_DELIVERY_MAX_SIZE_MB * 1024 * 1024;
     if (sizeBytes > maxBytes) {
       throw new AppError(
@@ -126,21 +323,21 @@ export class ProofOfDeliveryService {
 
     const contentHash = crypto.createHash('sha256').update(buffer).digest('hex');
     const signedAt = new Date();
-    // A handoff confirmation captured before the photo is bound into the
-    // completion payload here; one captured afterwards re-binds it in
-    // driverHandoffService. Either way the attestation hash covers the
-    // confirmed location + timestamp.
-    const handoffConfirmation = delivery.handoffConfirmation ?? null;
-    const attestation = buildCompletionAttestation({
+    const payload = {
+      schema: 'swiftchain.pod.v1',
       deliveryId,
       driverId: uploadedBy,
       photoHash: contentHash,
       photoRef: stored.key,
-      latitude,
-      longitude,
-      timestamp: signedAt,
-      handoffConfirmation,
-    });
+      latitude: input.latitude ?? null,
+      longitude: input.longitude ?? null,
+      timestamp: signedAt.toISOString(),
+    };
+    const canonicalPayload = JSON.stringify(payload);
+    const signature = crypto
+      .createHmac('sha256', env.POD_ATTESTATION_SECRET)
+      .update(canonicalPayload)
+      .digest('hex');
 
     const proofOfDelivery: IProofOfDelivery = {
       storageKey: stored.key,
@@ -151,12 +348,10 @@ export class ProofOfDeliveryService {
       uploadedBy,
       uploadedAt: signedAt,
       contentHash,
-      ...(handoffConfirmation ? { handoffConfirmation } : {}),
       signedPayload: {
-        payload: attestation.payload,
-        canonicalPayload: attestation.canonicalPayload,
-        signature: attestation.signature,
-        attestationHash: attestation.attestationHash,
+        payload,
+        canonicalPayload,
+        signature,
         signedAt,
       },
     };
@@ -178,28 +373,14 @@ export class ProofOfDeliveryService {
    * @throws {AppError} 400 — malformed delivery id.
    * @throws {AppError} 404 — delivery not found.
    */
-  async getProofOfDelivery(
-    deliveryId: string,
-    requester?: HandoffRequester,
-  ): Promise<IProofOfDelivery | null> {
+  async getProofOfDelivery(deliveryId: string): Promise<IProofOfDelivery | null> {
     if (!Types.ObjectId.isValid(deliveryId)) {
       throw new AppError('Invalid delivery ID format.', StatusCodes.BAD_REQUEST);
     }
 
-    const delivery = await Delivery.findById(deliveryId).select(
-      'proofOfDelivery handoffConfirmation userId driverId sender recipient',
-    );
+    const delivery = await Delivery.findById(deliveryId).select('proofOfDelivery');
     if (!delivery) {
       throw new AppError('Delivery not found.', StatusCodes.NOT_FOUND);
-    }
-
-    // HTTP reads pass the requester and are restricted to the delivery's
-    // participants (and admins); internal callers may omit it.
-    if (requester && !isDeliveryParticipant(delivery, requester)) {
-      throw new AppError(
-        "You are not allowed to view this delivery's proof of delivery.",
-        StatusCodes.FORBIDDEN,
-      );
     }
 
     return delivery.proofOfDelivery ?? null;
