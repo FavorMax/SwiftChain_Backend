@@ -5,6 +5,28 @@ export interface HandoffQrToken {
   expiresAt: number;
   nonce: string;
   signature: string;
+  version?: 1 | 2;
+}
+
+export type QrTokenErrorCode =
+  | 'invalid_format'
+  | 'invalid_signature'
+  | 'expired'
+  | 'revoked'
+  | 'unsupported_version';
+
+export class QrTokenError extends Error {
+  readonly code: QrTokenErrorCode;
+  constructor(code: QrTokenErrorCode, message: string) {
+    super(message);
+    this.name = 'QrTokenError';
+    this.code = code;
+  }
+}
+
+export interface VerifyQrTokenOptions {
+  now?: number;
+  isRevoked?: (claims: { deliveryId: string; nonce: string; tokenHash: string }) => boolean;
 }
 
 export function getQrTokenTtlSeconds(): number {
@@ -21,15 +43,23 @@ export function getQrTokenSecret(): string {
   return secret;
 }
 
+function sign(version: 1 | 2, deliveryId: string, expiresAt: number, nonce: string): string {
+  const payload =
+    version === 2
+      ? `v2:${deliveryId}:${expiresAt}:${nonce}`
+      : `${deliveryId}:${expiresAt}:${nonce}`;
+  return crypto.createHmac('sha256', getQrTokenSecret()).update(payload).digest('hex');
+}
+
 export function generateQrToken(
   deliveryId: string,
   now = Date.now(),
   nonce = crypto.randomUUID(),
 ): string {
   const expiresAt = now + getQrTokenTtlSeconds() * 1000;
-  const payload = `${deliveryId}:${expiresAt}:${nonce}`;
-  const signature = crypto.createHmac('sha256', getQrTokenSecret()).update(payload).digest('hex');
-  return Buffer.from(JSON.stringify({ deliveryId, expiresAt, nonce, signature })).toString(
+  const version = 2 as const;
+  const signature = sign(version, deliveryId, expiresAt, nonce);
+  return Buffer.from(JSON.stringify({ deliveryId, expiresAt, nonce, signature, version })).toString(
     'base64url',
   );
 }
@@ -38,37 +68,59 @@ export function hashQrToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function verifyQrToken(token: string): { deliveryId: string; expiresAt: number } {
+export function verifyQrToken(
+  token: string,
+  options: VerifyQrTokenOptions = {},
+): { deliveryId: string; expiresAt: number; nonce: string; version: 1 | 2 } {
   let decoded: HandoffQrToken;
   try {
     decoded = JSON.parse(Buffer.from(token, 'base64url').toString('utf-8')) as HandoffQrToken;
   } catch {
-    throw new Error('Invalid QR token format');
+    throw new QrTokenError('invalid_format', 'Invalid QR token format');
   }
-
   if (
     !decoded ||
     typeof decoded.deliveryId !== 'string' ||
     !decoded.deliveryId ||
     typeof decoded.expiresAt !== 'number' ||
+    !Number.isFinite(decoded.expiresAt) ||
     typeof decoded.nonce !== 'string' ||
+    !decoded.nonce ||
     typeof decoded.signature !== 'string'
   ) {
-    throw new Error('Invalid QR token format');
+    throw new QrTokenError('invalid_format', 'Invalid QR token format');
   }
-
-  if (Date.now() >= decoded.expiresAt) throw new Error('QR token has expired');
-
-  const payload = `${decoded.deliveryId}:${decoded.expiresAt}:${decoded.nonce}`;
-  const expected = crypto.createHmac('sha256', getQrTokenSecret()).update(payload).digest('hex');
+  const version = decoded.version ?? 1;
+  if (version !== 1 && version !== 2) {
+    throw new QrTokenError(
+      'unsupported_version',
+      `Unsupported QR token version: ${String(version)}`,
+    );
+  }
+  const expected = sign(version, decoded.deliveryId, decoded.expiresAt, decoded.nonce);
   const actualBuffer = Buffer.from(decoded.signature, 'hex');
   const expectedBuffer = Buffer.from(expected, 'hex');
   if (
     actualBuffer.length !== expectedBuffer.length ||
     !crypto.timingSafeEqual(actualBuffer, expectedBuffer)
   ) {
-    throw new Error('Invalid QR token signature');
+    throw new QrTokenError('invalid_signature', 'Invalid QR token signature');
   }
-
-  return { deliveryId: decoded.deliveryId, expiresAt: decoded.expiresAt };
+  if (
+    options.isRevoked?.({
+      deliveryId: decoded.deliveryId,
+      nonce: decoded.nonce,
+      tokenHash: hashQrToken(token),
+    })
+  ) {
+    throw new QrTokenError('revoked', 'QR token has been revoked');
+  }
+  const now = options.now ?? Date.now();
+  if (now >= decoded.expiresAt) throw new QrTokenError('expired', 'QR token has expired');
+  return {
+    deliveryId: decoded.deliveryId,
+    expiresAt: decoded.expiresAt,
+    nonce: decoded.nonce,
+    version,
+  };
 }

@@ -8,6 +8,7 @@ import auditService, { HandoffAuditOutcome } from './auditService';
 import { notificationService } from './notificationService';
 import { webhookService } from './webhookService';
 import { emitHandoffEvent } from '../sockets/connectionHandler';
+import deliveryQrService from './deliveryQrService';
 
 export interface VerifyHandoffInput {
   deliveryId: string;
@@ -56,6 +57,32 @@ export class HandoffService {
         'QR token does not belong to this delivery',
       );
       throw new AppError('QR token does not belong to this delivery', StatusCodes.BAD_REQUEST);
+    }
+
+    // #377 anti-replay: atomically claim the token nonce before marking the
+    // delivery used. A replayed/revoked token is rejected (409) and
+    // audit-logged inside claimHandoffToken; still emit main's failure
+    // notification so subscribers see the rejected attempt.
+    try {
+      await deliveryQrService.claimHandoffToken(token, deliveryId, { device, ip, actorId });
+    } catch (error) {
+      try {
+        const failedDelivery = await Delivery.findById(deliveryId);
+        if (failedDelivery) {
+          await this.notifyFailure(
+            failedDelivery,
+            error instanceof Error ? error.message : 'QR token is already used',
+          );
+        }
+      } catch {
+        // Notification failures must never replace the verification outcome.
+      }
+      // Preserve main's HTTP contract for replayed tokens; the claim
+      // service's own message distinguishes revocation for direct callers.
+      if (error instanceof AppError && error.statusCode === StatusCodes.CONFLICT) {
+        throw new AppError('QR token is expired or already used', StatusCodes.CONFLICT);
+      }
+      throw error;
     }
 
     const delivery = await Delivery.findOneAndUpdate(
